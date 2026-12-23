@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
@@ -16,6 +17,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.SystemClock
 import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.*
 import java.util.UUID
@@ -41,6 +43,11 @@ class BleManager(
         val desiredMtu: Int?
     ) {
         var connected = false
+        var discoveryReadyAt = 0L
+        var closing = false
+        var closeReason = ""
+        var closeTimeout: Job? = null
+        val disconnectResults = mutableListOf<MethodChannel.Result>()
         var mtu = DEFAULT_MTU
         var mtuNegotiated = false
         var mtuJob: Job? = null
@@ -54,6 +61,7 @@ class BleManager(
         val advance: (Any?) -> Boolean
     ) {
         var timeout: Job? = null
+        var pendingStart: Job? = null
     }
 
     private val connections = mutableMapOf<String, Connection>()
@@ -286,6 +294,10 @@ class BleManager(
                 desiredMtu: Int? = null) {
         val address = device.address
         val existing = connections[address]
+        if (existing?.closing == true) {
+            result.error("DISCONNECTING", "Previous GATT client is closing", null)
+            return
+        }
         if (existing?.connected == true) {
             result.error("ALREADY_CONNECTED", "Device already connected", null)
             return
@@ -310,9 +322,10 @@ class BleManager(
         }
     }
 
-    fun disconnect(remoteId: String) {
-        val connection = connections[remoteId] ?: return
-        closeConnection(remoteId, connection, "Disconnected by caller")
+    fun disconnect(remoteId: String, result: MethodChannel.Result) {
+        val connection = connections[remoteId] ?: return result.success(null)
+        connection.disconnectResults.add(result)
+        if (!connection.closing) closeConnection(remoteId, connection, "Disconnected by caller")
     }
 
     fun dispose() {
@@ -324,25 +337,55 @@ class BleManager(
     }
 
     private fun closeConnection(
-        address: String, connection: Connection, message: String, notify: Boolean = true
+        address: String,
+        connection: Connection,
+        message: String,
+        notify: Boolean = true,
+        status: Int? = null,
+        linkMissing: Boolean = false
     ) {
-        connections.remove(address)
-        resetLink(connection, message)
-        try { connection.gatt.disconnect() } catch (_: Exception) {}
-        try { connection.gatt.close() } catch (_: Exception) {}
-        if (notify) reportDisconnected(address, 0, message)
+        if (connections[address] !== connection) return
+        // Android 10 先等系统移除连接记录，再注销 clientIf，避免新旧客户端交叉。
+        val waitForDisconnect = Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+            notify && connection.connected && !connection.closing && !linkMissing
+        connection.closing = true
+        connection.closeReason = message
+        resetLink(connection, message, status)
+        if (status == null) {
+            try {
+                connection.gatt.disconnect()
+                if (waitForDisconnect) {
+                    connection.closeTimeout = scope.launch {
+                        delay(DISCONNECT_TIMEOUT_MS)
+                        finishClose(address, connection)
+                    }
+                    return
+                }
+            } catch (_: SecurityException) {}
+        }
+        finishClose(address, connection, notify)
     }
 
-    private fun resetLink(connection: Connection, message: String) {
+    private fun finishClose(address: String, connection: Connection, notify: Boolean = true) {
+        if (connections[address] !== connection) return
+        connections.remove(address)
+        connection.closeTimeout?.cancel()
+        try { connection.gatt.close() } catch (_: Exception) {}
+        if (notify) reportDisconnected(address, 0, connection.closeReason)
+        connection.disconnectResults.forEach { it.success(null) }
+        connection.disconnectResults.clear()
+    }
+
+    private fun resetLink(connection: Connection, message: String, status: Int?) {
         connection.connected = false
         connection.mtu = DEFAULT_MTU
         connection.mtuNegotiated = false
         connection.initialMtuInFlight = false
         connection.mtuJob?.cancel()
         connection.mtuJob = null
-        connection.connectResult?.error("DISCONNECTED", message, null)
+        connection.connectResult?.error("DISCONNECTED", message, status)
         connection.connectResult = null
-        takeOperation(connection)?.result?.error("DISCONNECTED", message, null)
+        takeOperation(connection)?.result?.error("DISCONNECTED", message, status)
     }
 
     private fun reportDisconnected(address: String, status: Int, message: String) {
@@ -374,6 +417,7 @@ class BleManager(
         timeout: Int,
         result: MethodChannel.Result,
         advance: (Any?) -> Boolean = { true },
+        readyAt: Long = 0L,
         start: () -> Boolean
     ) {
         if (connection.operation != null) {
@@ -382,22 +426,62 @@ class BleManager(
         }
         val operation = Operation(key, result, advance)
         connection.operation = operation
-        try {
-            if (!start()) throw IllegalStateException("Android rejected $key")
-            operation.timeout = scope.launch {
-                delay(timeout.coerceAtLeast(1) * 1000L)
-                takeOperation(connection)?.result?.error("TIMEOUT", "$key timed out", null)
-                // Android callbacks carry no request ID. Retire this link before accepting another operation.
-                closeConnection(connection.gatt.device.address, connection, "$key timed out")
+        operation.timeout = scope.launch {
+            delay(timeout.coerceAtLeast(1) * 1000L)
+            if (connection.operation !== operation) return@launch
+            takeOperation(connection)?.result?.error("TIMEOUT", "$key timed out", null)
+            // Android 回调没有请求 ID，超时后关闭旧链路。
+            closeConnection(connection.gatt.device.address, connection, "$key timed out")
+        }
+
+        fun begin() {
+            try {
+                if (!start()) throw IllegalStateException("Android rejected $key")
+            } catch (e: Exception) {
+                failOperation(connection, e)
             }
-        } catch (e: Exception) {
-            failOperation(connection, e)
+        }
+        val remaining = readyAt - SystemClock.elapsedRealtime()
+        val checkRegistration = key == "discover" && Build.VERSION.SDK_INT == Build.VERSION_CODES.Q
+        if (remaining > 0 || checkRegistration) {
+            operation.pendingStart = scope.launch {
+                if (remaining > 0) delay(remaining)
+                if (checkRegistration && !isGattRegistered(connection)) {
+                    // 仅等待当前连接登记，不重新 connectGatt 或重复发起服务发现。
+                    delay(500)
+                    if (connection.operation !== operation) return@launch
+                    if (!isGattRegistered(connection)) {
+                        val reason = "Android GATT connection missing before service discovery"
+                        val pending = takeOperation(connection)
+                        // MIUI 12.5 在 connId 缺失时直到 close() 才回调断开，不能先等回调。
+                        closeConnection(connection.gatt.device.address, connection, reason, linkMissing = true)
+                        pending?.result?.error("GATT_LINK_MISSING", reason, null)
+                        return@launch
+                    }
+                }
+                if (connection.operation === operation) begin()
+            }
+        } else {
+            begin()
+        }
+    }
+
+    // 系统查询只能确认设备级连接，不能证明当前 clientIf 的映射存在。
+    private fun isGattRegistered(connection: Connection): Boolean {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            ?: return true
+        return try {
+            manager.getConnectionState(connection.gatt.device, BluetoothProfile.GATT) ==
+                BluetoothProfile.STATE_CONNECTED
+        } catch (_: RuntimeException) {
+            true // 系统状态不可读时保留正常发现流程。
         }
     }
 
     private fun takeOperation(connection: Connection): Operation? {
         val operation = connection.operation
         connection.operation = null
+        operation?.pendingStart?.cancel()
         operation?.timeout?.cancel()
         return operation
     }
@@ -412,7 +496,8 @@ class BleManager(
         if (operation.key != key) return
         try {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                throw IllegalStateException("$key failed: $status")
+                takeOperation(connection)?.result?.error("GATT_ERROR", "$key failed: $status", status)
+                return
             }
             if (operation.advance(value)) takeOperation(connection)?.result?.success(value)
         } catch (e: Exception) {
@@ -422,7 +507,9 @@ class BleManager(
 
     fun discoverServices(remoteId: String, timeout: Int, result: MethodChannel.Result) {
         val connection = connected(remoteId, result) ?: return
-        startOperation(connection, "discover", timeout, result) { connection.gatt.discoverServices() }
+        startOperation(connection, "discover", timeout, result, readyAt = connection.discoveryReadyAt) {
+            connection.gatt.discoverServices()
+        }
     }
 
     fun readRssi(remoteId: String, timeout: Int, result: MethodChannel.Result) {
@@ -614,17 +701,26 @@ class BleManager(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) =
             forConnection(gatt) { connection ->
                 val address = gatt.device.address
+                if (connection.closing) {
+                    if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                        finishClose(address, connection)
+                    }
+                    return@forConnection
+                }
                 if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                     val message = hciStatusString(status)
                     val keepForReconnect = connection.autoConnect && connection.connectResult == null
                     if (keepForReconnect) {
-                        resetLink(connection, message)
+                        resetLink(connection, message, status)
                     } else {
-                        closeConnection(address, connection, message, notify = false)
+                        closeConnection(address, connection, message, notify = false, status = status)
                     }
                     reportDisconnected(address, status, message)
                 } else if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (connection.connected) return@forConnection
                     connection.connected = true
+                    // 外设可能主动协商 MTU。只等待剩余时间，不延迟后续服务发现。
+                    connection.discoveryReadyAt = SystemClock.elapsedRealtime() + MTU_REQUEST_PREDELAY_MS
                     val desiredMtu = connection.desiredMtu
                     if (connection.connectResult != null && desiredMtu != null && desiredMtu > DEFAULT_MTU) {
                         connection.mtuJob = scope.launch {
@@ -814,6 +910,7 @@ class BleManager(
     companion object {
         /** 连接后请求 MTU 前的预延迟（毫秒），等待外设主动 MTU 更新完成。 */
         private const val MTU_REQUEST_PREDELAY_MS = 350L
+        private const val DISCONNECT_TIMEOUT_MS = 2_000L
         private const val INITIAL_MTU_TIMEOUT_MS = 5_000L
         private const val DEFAULT_MTU = 23
         private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")

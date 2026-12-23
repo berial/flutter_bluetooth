@@ -400,8 +400,7 @@ class FlutterBluetoothPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
             result.error("INVALID_ARG", "remoteId required", null); return
         }
 
-        bleManager.disconnect(remoteId.uppercase())
-        result.success(null)
+        bleManager.disconnect(remoteId.uppercase(), result)
     }
 
     // ─── GATT 操作 ─────────────────────────────────────────────────────

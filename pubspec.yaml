@@ -1,7 +1,7 @@
 name: flutter_bluetooth
 description: A Flutter Bluetooth plugin for Android that supports both classic Bluetooth and BLE scanning.
   API mimics flutter_blue_plus.
-version: 0.1.0
+version: 0.1.1
 homepage: https://github.com/berial/flutter_bluetooth
 
 environment:

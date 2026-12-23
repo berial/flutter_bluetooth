@@ -61,6 +61,8 @@ class BluetoothDevice {
 
   /// 连接中用于取消的 Completer。null 表示当前无进行中的连接尝试。
   Completer<void>? _connectCompleter;
+  Future<void>? _pendingConnect;
+  Future<void>? _pendingDisconnect;
 
   /// ── 配对状态（仅 Android）────────────────────────────────────────────
 
@@ -143,8 +145,18 @@ class BluetoothDevice {
     bool autoConnect = false,
     Duration timeout = const Duration(seconds: 35),
     int? mtu,
-  }) async {
-    if (_connectCompleter != null || _isBleConnected || isDisconnecting) return;
+  }) {
+    // 同一设备并发连接共享首次调用的参数和结果，避免后续调用提前发现服务。
+    if (isDisconnecting) {
+      return Future.error(_connectError(
+          FbpErrorCode.deviceIsDisconnected, 'Device is disconnecting'));
+    }
+    if (_isBleConnected) return Future.value();
+    return _pendingConnect ??= _connectOnce(autoConnect, timeout, mtu)
+        .whenComplete(() => _pendingConnect = null);
+  }
+
+  Future<void> _connectOnce(bool autoConnect, Duration timeout, int? mtu) async {
     final bluetooth = FlutterBluetooth.instance;
     final canceled = _connectCompleter = Completer<void>();
     _disconnectReason = null;
@@ -169,8 +181,10 @@ class BluetoothDevice {
     } catch (e) {
       _disconnectReason ??= DisconnectReason(
         platform: ErrorPlatform.android,
-        code: FbpErrorCode.unknown.index,
-        description: 'Connect failed: $e',
+        code: e is FlutterBluetoothException
+            ? int.tryParse(e.code) ?? FbpErrorCode.unknown.index
+            : FbpErrorCode.unknown.index,
+        description: e is FlutterBluetoothException ? e.description : 'Connect failed: $e',
       );
       if (!isDisconnecting) {
         _setConnectionState(_isRfcommConnected
@@ -214,9 +228,12 @@ class BluetoothDevice {
   ///
   /// 调用时立即推送 [BluetoothConnectionState.disconnecting] 中间态，
   /// 底层断开完成后由原生事件推送 [BluetoothConnectionState.disconnected]。
-  Future<void> disconnect({int timeout = 35}) async {
-    if (isDisconnecting) return;
+  Future<void> disconnect({int timeout = 35}) {
+    return _pendingDisconnect ??= _disconnectOnce(timeout)
+        .whenComplete(() => _pendingDisconnect = null);
+  }
 
+  Future<void> _disconnectOnce(int timeout) async {
     _setConnectionState(BluetoothConnectionState.disconnecting);
     final canceled = _connectCompleter;
     if (canceled != null && !canceled.isCompleted) {

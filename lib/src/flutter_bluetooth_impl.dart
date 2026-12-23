@@ -564,12 +564,30 @@ class FlutterBluetooth {
 
   // ─── 内部方法（由 device/characteristic/descriptor 调用）────────────────
 
+  // GATT 断开时方法通道与事件通道可能先后到达，统一 Android 133 的错误类型。
+  Future<T?> _invokeGatt<T>(String method, Map<String, Object?> arguments) async {
+    try {
+      return await _channel.invokeMethod<T>(method, arguments);
+    } on PlatformException catch (error) {
+      if (error.details != 133 ||
+          (error.code != 'DISCONNECTED' && error.code != 'GATT_ERROR')) {
+        rethrow;
+      }
+      throw FlutterBluetoothException(
+        platform: ErrorPlatform.android,
+        function: method,
+        code: '133',
+        description: error.message ?? 'GATT_ERROR',
+      );
+    }
+  }
+
   Future<void> _connect({
     required String remoteId,
     bool autoConnect = false,
     int? mtu,
   }) async {
-    await _channel.invokeMethod('connect', {
+    await _invokeGatt<void>('connect', {
       'remoteId': remoteId,
       'autoConnect': autoConnect,
       'mtu': mtu,
@@ -599,7 +617,7 @@ class FlutterBluetooth {
     required String remoteId,
     int timeout = 15,
   }) async {
-    final result = await _channel.invokeMethod<List>('discoverServices', {
+    final result = await _invokeGatt<List>('discoverServices', {
       'remoteId': remoteId,
       'timeout': timeout,
     });
@@ -730,7 +748,7 @@ class FlutterBluetooth {
     int timeout = 15,
   }) async {
     final result =
-        await _channel.invokeMethod<bool>('setNotifyValue', {
+        await _invokeGatt<bool>('setNotifyValue', {
       'remoteId': remoteId,
       'primaryServiceUuid': primaryServiceUuid?.str,
       'serviceUuid': serviceUuid.str,

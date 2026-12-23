@@ -53,6 +53,75 @@ void main() {
   });
 
   group('设备与连接', () {
+    test('原生断开未确认前不释放等待者，也不发起新连接', () async {
+      final device = BluetoothDevice.fromId('00:11:22:33:44:03');
+      addTearDown(device.dispose);
+      final ack = Completer<Object?>();
+      final calls = <String>[];
+      _messenger.setMockMethodCallHandler(_methods, (call) async {
+        calls.add(call.method);
+        if (call.method == 'disconnect') return ack.future;
+        return null;
+      });
+      await device.connect();
+      final pending = device.disconnect();
+      expect(identical(pending, device.disconnect()), isTrue);
+      await expectLater(device.connect(), throwsA(isA<FlutterBluetoothException>()));
+      expect(calls, ['connect', 'disconnect']);
+      expect(device.isDisconnecting, isTrue);
+      ack.complete();
+      await pending;
+      expect(device.isDisconnected, isTrue);
+      await device.connect();
+      expect(calls, ['connect', 'disconnect', 'disconnectRfcomm', 'connect']);
+    });
+
+    test('并发连接共用原生请求，并等待同一次连接真正完成', () async {
+      final device = BluetoothDevice.fromId('00:11:22:33:44:01');
+      addTearDown(device.dispose);
+      final reply = Completer<Object?>();
+      var calls = 0;
+      _messenger.setMockMethodCallHandler(_methods, (call) async {
+        if (call.method != 'connect') return null;
+        calls++;
+        return reply.future;
+      });
+      final first = device.connect();
+      final second = device.connect();
+      expect(identical(first, second), isTrue);
+      await _flush();
+      expect(calls, 1);
+      expect(device.isConnecting, isTrue);
+      reply.complete();
+      await Future.wait([first, second]);
+      expect(device.isConnected, isTrue);
+    });
+
+    test('原生方法先返回 133 时保留原因，可重新连接并识别发现服务错误', () async {
+      final device = BluetoothDevice.fromId('00:11:22:33:44:02');
+      addTearDown(device.dispose);
+      var attempts = 0;
+      _messenger.setMockMethodCallHandler(_methods, (call) async {
+        if (call.method == 'connect' && ++attempts == 1) {
+          throw PlatformException(
+              code: 'DISCONNECTED', message: 'GATT_ERROR', details: 133);
+        }
+        if (call.method == 'discoverServices') {
+          throw PlatformException(
+              code: 'GATT_ERROR', message: 'discover failed: 133', details: 133);
+        }
+        return null;
+      });
+      final failure = throwsA(isA<FlutterBluetoothException>()
+          .having((e) => e.code, 'code', '133'));
+      await expectLater(device.connect(), failure);
+      expect(device.disconnectReason?.code, 133);
+      expect(device.isDisconnected, isTrue);
+      await device.connect();
+      expect(attempts, 2);
+      await expectLater(device.discoverServices(), failure);
+    });
+
     test('同一地址通过 fromId、重复扫描和已配对列表返回同一设备', () async {
       const address = '00:11:22:33:44:AA';
       final bluetooth = FlutterBluetooth.instance;
